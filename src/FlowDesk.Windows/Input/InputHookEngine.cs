@@ -56,6 +56,9 @@ public sealed class InputHookEngine : IDisposable
     private volatile bool _running;
     private readonly ManualResetEventSlim _startedEvent = new(false);
 
+    public bool IsKeyboardHookActive => _keyboardHook != IntPtr.Zero;
+    public bool IsMouseHookActive => _mouseHook != IntPtr.Zero;
+    public bool IsRawInputActive { get; private set; }
     public ChannelReader<CapturedInputItem> Events => _channel.Reader;
 
     public InputHookEngine(OwnershipStateMachine stateMachine)
@@ -111,7 +114,7 @@ public sealed class InputHookEngine : IDisposable
                     hwndTarget = _rawInputHwnd
                 }
             };
-            NativeMethods.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<NativeMethods.RAWINPUTDEVICE>());
+            IsRawInputActive = NativeMethods.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<NativeMethods.RAWINPUTDEVICE>());
         }
 
         _keyboardHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _keyboardProc, hMod, 0);

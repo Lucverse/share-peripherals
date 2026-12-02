@@ -3,11 +3,13 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:models="clr-namespace:FlowDesk.Core.Models;assembly=FlowDesk.Core"
         Title="FlowDesk — Peripheral Sharing"
-        Width="860" Height="620" MinWidth="760" MinHeight="520"
+        Width="900" Height="680" MinWidth="780" MinHeight="560"
         WindowStartupLocation="CenterScreen"
         Background="#0F172A"
         Foreground="#F8FAFC">
     <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVis" />
+
         <Style TargetType="Button">
             <Setter Property="Background" Value="#2563EB" />
             <Setter Property="Foreground" Value="White" />
@@ -75,6 +77,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <!-- Status Header -->
@@ -102,6 +105,7 @@
                     </TextBlock>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Content="{Binding ConsoleToggleLabel}" Background="#0F172A" Click="OnToggleConsoleClick" Margin="0,0,8,0" />
                     <Button Content="Switch Control" Click="OnSwitchControlClick" Margin="0,0,8,0" />
                     <Button Content="Return Local" Background="#334155" Click="OnReturnLocalClick" Margin="0,0,8,0" />
                     <Button Content="Disconnect" Background="#991B1B" Click="OnDisconnectClick" />
@@ -109,7 +113,7 @@
             </Grid>
         </Border>
 
-        <!-- Pairing Banner -->
+        <!-- Connection / Pairing Banner -->
         <Border Grid.Row="1" Margin="0,10,0,0" Padding="12" Background="#172554" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="8">
             <Border.Style>
                 <Style TargetType="Border">
@@ -121,7 +125,10 @@
                     </Style.Triggers>
                 </Style>
             </Border.Style>
-            <TextBlock Text="{Binding PairingBannerText}" Foreground="#DBEAFE" FontSize="13" FontWeight="SemiBold" />
+            <DockPanel LastChildFill="True">
+                <Button Content="Dismiss" DockPanel.Dock="Right" Background="#1E3A8A" Padding="10,4" Click="OnDismissBannerClick" />
+                <TextBlock Text="{Binding PairingBannerText}" Foreground="#DBEAFE" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,10,0" />
+            </DockPanel>
         </Border>
 
         <!-- Main Tabs -->
@@ -145,11 +152,12 @@
                             </Grid.RowDefinitions>
                             <TextBlock Text="Discovered Laptops on LAN / Wi-Fi" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10" />
                             <ListBox x:Name="DiscoveredList" Grid.Row="1" ItemsSource="{Binding DiscoveredPeers}"
+                                     HorizontalContentAlignment="Stretch"
                                      Background="#0F172A" BorderBrush="#334155" Foreground="#F8FAFC">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
                                         <DockPanel Margin="4" LastChildFill="True">
-                                            <Button Content="Connect / Pair" DockPanel.Dock="Right" Click="OnConnectDiscoveredClick" Tag="{Binding}" />
+                                            <Button Content="Connect / Pair" DockPanel.Dock="Right" Margin="10,0,0,0" Click="OnConnectDiscoveredClick" Tag="{Binding}" />
                                             <StackPanel>
                                                 <TextBlock Text="{Binding DeviceName}" FontWeight="SemiBold" Foreground="#F8FAFC" />
                                                 <TextBlock Foreground="#94A3B8" FontSize="11">
@@ -162,7 +170,7 @@
                             </ListBox>
 
                             <StackPanel Grid.Row="2" Margin="0,12,0,0">
-                                <TextBlock Text="Manual IP Fallback (if Wi-Fi blocks multicast)" FontSize="12" Foreground="#94A3B8" Margin="0,0,0,6" />
+                                <TextBlock Text="Manual IP Fallback (if Wi-Fi blocks discovery)" FontSize="12" Foreground="#94A3B8" Margin="0,0,0,6" />
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -202,11 +210,13 @@
                                     <Run Text="ID:" /><Run Text="{Binding LocalDeviceIdShort, Mode=OneWay}" Foreground="#E2E8F0" />
                                     <Run Text="  ·  Cert:" /><Run Text="{Binding CertificateThumbprintShort, Mode=OneWay}" Foreground="#E2E8F0" />
                                 </TextBlock>
+                                <TextBlock Text="{Binding LocalIpSummary}" FontSize="11" Foreground="#60A5FA" Margin="0,3,0,0" TextWrapping="Wrap" />
                                 <TextBlock Text="{Binding PortSummary}" FontSize="11" Foreground="#64748B" Margin="0,2,0,12" />
                             </StackPanel>
 
                             <TextBlock Grid.Row="1" Text="Trusted Paired Peers" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8" />
-                            <ListBox Grid.Row="2" ItemsSource="{Binding TrustedPeers}" Background="#0F172A" BorderBrush="#334155" Foreground="#F8FAFC">
+                            <ListBox Grid.Row="2" ItemsSource="{Binding TrustedPeers}" HorizontalContentAlignment="Stretch"
+                                     Background="#0F172A" BorderBrush="#334155" Foreground="#F8FAFC">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
                                         <DockPanel Margin="4">
@@ -352,37 +362,63 @@
             </TabItem>
 
             <!-- General & Diagnostics Tab -->
-            <TabItem Header="General &amp; Logs">
-                <Grid Margin="0,12,0,0">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-
-                    <Border Background="#1E293B" CornerRadius="8" Padding="14" BorderBrush="#334155" BorderThickness="1">
-                        <StackPanel>
-                            <CheckBox Content="Start FlowDesk automatically when signing into Windows" IsChecked="{Binding StartWithWindows}" />
-                            <TextBlock Margin="0,8,0,0" Foreground="#CBD5E1" FontSize="13">
-                                <Run Text="Emergency Local Escape Hotkey:" FontWeight="SemiBold" />
-                                <Run Text=" Ctrl + Alt + Shift + F12" Foreground="#60A5FA" FontWeight="Bold" />
-                                <Run Text=" — immediately releases all keys and restores local control." />
-                            </TextBlock>
+            <TabItem Header="General">
+                <Border Background="#1E293B" CornerRadius="8" Padding="18" Margin="0,12,0,0" BorderBrush="#334155" BorderThickness="1">
+                    <StackPanel>
+                        <TextBlock Text="Startup &amp; Safety" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,12" />
+                        <CheckBox Content="Start FlowDesk automatically when signing into Windows" IsChecked="{Binding StartWithWindows}" />
+                        <TextBlock Margin="0,12,0,0" Foreground="#CBD5E1" FontSize="13">
+                            <Run Text="Emergency Local Escape Hotkey:" FontWeight="SemiBold" />
+                            <Run Text=" Ctrl + Alt + Shift + F12" Foreground="#60A5FA" FontWeight="Bold" />
+                            <Run Text=" — immediately releases all keys and restores local control." />
+                        </TextBlock>
+                        <TextBlock Margin="0,10,0,0" Foreground="#94A3B8" FontSize="12" TextWrapping="Wrap">
+                            If one laptop cannot discover or connect to the other, open the Console at the bottom of this window and verify that Windows Firewall allows FlowDesk on TCP 48750, TCP 48751, and UDP 48752 (or set your Wi-Fi network profile to Private).
+                        </TextBlock>
+                        <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                            <Button Content="Open Logs Folder" Click="OnOpenLogsFolderClick" Margin="0,0,10,0" />
+                            <Button Content="Refresh Network IPs" Background="#334155" Click="OnRefreshNetworkClick" />
                         </StackPanel>
-                    </Border>
-
-                    <Border Grid.Row="1" Margin="0,12,0,0" Background="#1E293B" CornerRadius="8" Padding="14" BorderBrush="#334155" BorderThickness="1">
-                        <Grid>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="*" />
-                            </Grid.RowDefinitions>
-                            <TextBlock Text="Diagnostics Log" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8" />
-                            <ListBox Grid.Row="1" ItemsSource="{Binding Logs}" Background="#0F172A" BorderBrush="#334155"
-                                     Foreground="#CBD5E1" FontFamily="Consolas" FontSize="12" />
-                        </Grid>
-                    </Border>
-                </Grid>
+                    </StackPanel>
+                </Border>
             </TabItem>
         </TabControl>
+
+        <!-- Collapsible Live Background Console Drawer -->
+        <Border Grid.Row="3"
+                Margin="0,12,0,0"
+                Height="185"
+                Visibility="{Binding IsConsoleVisible, Converter={StaticResource BoolToVis}}"
+                Background="#020617"
+                BorderBrush="#334155"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="10">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <DockPanel Margin="0,0,0,6">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button Content="Clear" Background="#1E293B" Padding="8,3" FontSize="11" Click="OnClearConsoleClick" Margin="0,0,6,0" />
+                        <Button Content="Copy" Background="#1E293B" Padding="8,3" FontSize="11" Click="OnCopyConsoleClick" Margin="0,0,6,0" />
+                        <Button Content="Hide" Background="#334155" Padding="8,3" FontSize="11" Click="OnToggleConsoleClick" />
+                    </StackPanel>
+                    <TextBlock Text="BACKGROUND CONSOLE (Live Timestamped Logs)" FontSize="11" FontWeight="SemiBold" Foreground="#94A3B8" VerticalAlignment="Center" />
+                </DockPanel>
+
+                <ListBox x:Name="ConsoleListBox"
+                         Grid.Row="1"
+                         ItemsSource="{Binding Logs}"
+                         Background="#020617"
+                         BorderThickness="0"
+                         Foreground="#E2E8F0"
+                         FontFamily="Consolas"
+                         FontSize="11.5"
+                         ScrollViewer.HorizontalScrollBarVisibility="Auto" />
+            </Grid>
+        </Border>
     </Grid>
 </Window>

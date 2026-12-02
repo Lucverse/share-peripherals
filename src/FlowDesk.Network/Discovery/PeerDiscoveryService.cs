@@ -4,14 +4,15 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using FlowDesk.Core.Logging;
 using FlowDesk.Core.Models;
 
 namespace FlowDesk.Network.Discovery;
 
 /// <summary>
-/// Discovers FlowDesk peers on the same Wi-Fi/LAN using UDP multicast (with broadcast fallback)
-/// so devices find each other without manual IP entry, while supporting manual IP fallback when
-/// AP client isolation blocks multicast.
+/// Discovers FlowDesk peers on the same Wi-Fi/LAN by broadcasting & multicasting across
+/// every active IPv4 network interface (including directed subnet broadcast so multi-NIC
+/// laptops with Hyper-V/WSL/VPN adapters always advertise on Wi-Fi/LAN).
 /// </summary>
 public sealed class PeerDiscoveryService : IDisposable
 {
@@ -22,12 +23,14 @@ public sealed class PeerDiscoveryService : IDisposable
     private readonly int _controlPort;
     private readonly int _discoveryPort;
     private readonly string _thumbprint;
+    private readonly FlowDeskLogger? _logger;
     private readonly ConcurrentDictionary<Guid, DiscoveredPeer> _peers = new();
 
     private UdpClient? _listener;
     private CancellationTokenSource? _cts;
     private Task? _listenTask;
     private Task? _announceTask;
+    private bool _loggedFirstBeacon;
 
     public event Action<IReadOnlyList<DiscoveredPeer>>? PeersChanged;
 
@@ -35,25 +38,62 @@ public sealed class PeerDiscoveryService : IDisposable
         Guid DeviceId,
         string DeviceName,
         int ControlPort,
-        string Thumbprint);
+        string Thumbprint,
+        string[]? CandidateIps = null);
 
     public PeerDiscoveryService(
         Guid localDeviceId,
         Func<string> getDeviceName,
         int controlPort,
         int discoveryPort,
-        string thumbprint)
+        string thumbprint,
+        FlowDeskLogger? logger = null)
     {
         _localDeviceId = localDeviceId;
         _getDeviceName = getDeviceName;
         _controlPort = controlPort;
         _discoveryPort = discoveryPort;
         _thumbprint = thumbprint;
+        _logger = logger;
     }
 
     public IReadOnlyList<DiscoveredPeer> GetCurrentPeers()
     {
         return _peers.Values.OrderBy(p => p.DeviceName, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public static IReadOnlyList<(string InterfaceName, IPAddress Address, IPAddress Mask)> GetActiveIPv4Interfaces()
+    {
+        var results = new List<(string, IPAddress, IPAddress)>();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    if (IPAddress.IsLoopback(ua.Address)) continue;
+
+                    // Skip APIPA 169.254.x.x link-local unless nothing else exists
+                    byte[] b = ua.Address.GetAddressBytes();
+                    if (b[0] == 169 && b[1] == 254) continue;
+
+                    var mask = ua.IPv4Mask ?? IPAddress.Parse("255.255.255.0");
+                    results.Add((ni.Name, ua.Address, mask));
+                }
+            }
+        }
+        catch
+        {
+            // Best effort
+        }
+        return results;
     }
 
     public void Start()
@@ -68,50 +108,37 @@ public sealed class PeerDiscoveryService : IDisposable
 
         TryJoinMulticastGroups(_listener);
 
+        var nics = GetActiveIPv4Interfaces();
+        string nicSummary = nics.Count == 0
+            ? "none"
+            : string.Join(", ", nics.Select(n => $"{n.InterfaceName}={n.Address}"));
+        _logger?.Info("DISC", $"Listening on UDP {_discoveryPort} (active IPv4 interfaces: {nicSummary})");
+
         _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
         _announceTask = Task.Run(() => AnnounceLoopAsync(_cts.Token));
     }
 
-    private static void TryJoinMulticastGroups(UdpClient client)
+    private void TryJoinMulticastGroups(UdpClient client)
     {
         try
         {
             client.JoinMulticastGroup(MulticastGroup);
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore if default interface fails
+            _logger?.Debug("DISC", $"Default JoinMulticastGroup skipped: {ex.Message}");
         }
 
-        try
+        foreach (var (name, ip, _) in GetActiveIPv4Interfaces())
         {
-            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            try
             {
-                if (ni.OperationalStatus != OperationalStatus.Up ||
-                    ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                {
-                    continue;
-                }
-
-                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
-                {
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
-                    {
-                        try
-                        {
-                            client.JoinMulticastGroup(MulticastGroup, ua.Address);
-                        }
-                        catch
-                        {
-                            // Best effort per NIC
-                        }
-                    }
-                }
+                client.JoinMulticastGroup(MulticastGroup, ip);
             }
-        }
-        catch
-        {
-            // Best effort
+            catch (Exception ex)
+            {
+                _logger?.Debug("DISC", $"JoinMulticastGroup failed on {name} ({ip}): {ex.Message}");
+            }
         }
     }
 
@@ -139,15 +166,17 @@ public sealed class PeerDiscoveryService : IDisposable
                     LastSeenUtc = DateTimeOffset.UtcNow
                 };
 
-                bool addedOrChanged = !_peers.TryGetValue(beacon.DeviceId, out var existing) ||
-                                      existing.Address != peer.Address ||
-                                      existing.DeviceName != peer.DeviceName ||
-                                      existing.ControlPort != peer.ControlPort;
+                bool isNew = !_peers.TryGetValue(beacon.DeviceId, out var existing);
+                bool changed = isNew ||
+                               existing!.Address != peer.Address ||
+                               existing.DeviceName != peer.DeviceName ||
+                               existing.ControlPort != peer.ControlPort;
 
                 _peers[beacon.DeviceId] = peer;
 
-                if (addedOrChanged)
+                if (changed)
                 {
+                    _logger?.Info("DISC", $"Discovered peer '{peer.DeviceName}' at {peer.Address}:{peer.ControlPort} (ID {peer.DeviceId.ToString()[..8]})");
                     PeersChanged?.Invoke(GetCurrentPeers());
                 }
             }
@@ -155,8 +184,9 @@ public sealed class PeerDiscoveryService : IDisposable
             {
                 break;
             }
-            catch
+            catch (Exception ex)
             {
+                _logger?.Warn("DISC", $"Discovery receive error: {ex.Message}");
                 await Task.Delay(250, ct).ConfigureAwait(false);
             }
         }
@@ -164,8 +194,6 @@ public sealed class PeerDiscoveryService : IDisposable
 
     private async Task AnnounceLoopAsync(CancellationToken ct)
     {
-        using var sender = new UdpClient();
-        sender.EnableBroadcast = true;
         var multicastEp = new IPEndPoint(MulticastGroup, _discoveryPort);
         var broadcastEp = new IPEndPoint(IPAddress.Broadcast, _discoveryPort);
 
@@ -173,23 +201,67 @@ public sealed class PeerDiscoveryService : IDisposable
         {
             try
             {
+                var nics = GetActiveIPv4Interfaces();
                 var beacon = new DiscoveryBeacon(
                     _localDeviceId,
                     _getDeviceName(),
                     _controlPort,
-                    _thumbprint);
+                    _thumbprint,
+                    nics.Select(n => n.Address.ToString()).ToArray());
                 byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(beacon));
 
-                await sender.SendAsync(bytes, bytes.Length, multicastEp).ConfigureAwait(false);
-                await sender.SendAsync(bytes, bytes.Length, broadcastEp).ConfigureAwait(false);
+                int sentCount = 0;
+                foreach (var (name, ip, mask) in nics)
+                {
+                    try
+                    {
+                        using var nicSender = new UdpClient(new IPEndPoint(ip, 0));
+                        nicSender.EnableBroadcast = true;
+                        nicSender.MulticastLoopback = false;
 
-                // Expire stale peers unseen for 10 seconds
+                        try
+                        {
+                            nicSender.Client.SetSocketOption(
+                                SocketOptionLevel.IP,
+                                SocketOptionName.MulticastInterface,
+                                ip.GetAddressBytes());
+                        }
+                        catch { }
+
+                        // 1. Multicast on this specific NIC
+                        await nicSender.SendAsync(bytes, bytes.Length, multicastEp).ConfigureAwait(false);
+
+                        // 2. Directed subnet broadcast (e.g. 10.222.209.255)
+                        var directedBroadcast = ComputeDirectedBroadcast(ip, mask);
+                        if (!directedBroadcast.Equals(IPAddress.Broadcast))
+                        {
+                            await nicSender.SendAsync(bytes, bytes.Length, new IPEndPoint(directedBroadcast, _discoveryPort)).ConfigureAwait(false);
+                        }
+
+                        // 3. Limited broadcast on this NIC
+                        await nicSender.SendAsync(bytes, bytes.Length, broadcastEp).ConfigureAwait(false);
+                        sentCount++;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Debug("DISC", $"Beacon send failed on {name} ({ip}): {ex.Message}");
+                    }
+                }
+
+                if (!_loggedFirstBeacon)
+                {
+                    _loggedFirstBeacon = true;
+                    _logger?.Info("DISC", $"Discovery beacon active across {sentCount} IPv4 interface(s)");
+                }
+
+                // Expire stale peers unseen for 12 seconds
                 bool pruned = false;
-                var cutoff = DateTimeOffset.UtcNow.AddSeconds(-10);
+                var cutoff = DateTimeOffset.UtcNow.AddSeconds(-12);
                 foreach (var kv in _peers)
                 {
-                    if (kv.Value.LastSeenUtc < cutoff && _peers.TryRemove(kv.Key, out _))
+                    if (kv.Value.LastSeenUtc < cutoff && _peers.TryRemove(kv.Key, out var removed))
                     {
+                        _logger?.Info("DISC", $"Peer '{removed.DeviceName}' ({removed.Address}) timed out from discovery");
                         pruned = true;
                     }
                 }
@@ -202,9 +274,9 @@ public sealed class PeerDiscoveryService : IDisposable
             {
                 break;
             }
-            catch
+            catch (Exception ex)
             {
-                // Best effort when Wi-Fi is switching or offline
+                _logger?.Warn("DISC", $"Announce loop error: {ex.Message}");
             }
 
             try
@@ -216,6 +288,18 @@ public sealed class PeerDiscoveryService : IDisposable
                 break;
             }
         }
+    }
+
+    private static IPAddress ComputeDirectedBroadcast(IPAddress ip, IPAddress mask)
+    {
+        byte[] ipBytes = ip.GetAddressBytes();
+        byte[] maskBytes = mask.GetAddressBytes();
+        byte[] broadcast = new byte[4];
+        for (int i = 0; i < 4; i++)
+        {
+            broadcast[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
+        }
+        return new IPAddress(broadcast);
     }
 
     public void Dispose()

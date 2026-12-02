@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Security.Cryptography;
 using FlowDesk.Core.Display;
+using FlowDesk.Core.Logging;
 using FlowDesk.Core.Models;
 using FlowDesk.Core.Protocol;
 using FlowDesk.Core.State;
@@ -46,6 +47,7 @@ public sealed class FlowDeskCoordinator : IAsyncDisposable
     private ClipboardOfferPayload? _latestRemoteOffer;
     private DateTimeOffset _lastAutoConnectAttempt = DateTimeOffset.MinValue;
 
+    public FlowDeskLogger Logger { get; } = new();
     public AppSettings Settings { get; }
     public OwnershipStateMachine StateMachine { get; } = new();
     public FlowDeskNetworkHost NetworkHost => _networkHost;
@@ -76,6 +78,9 @@ public sealed class FlowDeskCoordinator : IAsyncDisposable
     public FlowDeskCoordinator(SettingsStore settingsStore)
     {
         _settingsStore = settingsStore;
+        Logger.EnableFileLogging(Path.Combine(_settingsStore.AppDataDirectory, "logs"));
+        Logger.EntryLogged += entry => LogAdded?.Invoke(entry.FormattedConsoleLine);
+
         Settings = _settingsStore.Load();
 
         _certManager = DeviceCertificateManager.LoadOrCreate(
@@ -90,7 +95,8 @@ public sealed class FlowDeskCoordinator : IAsyncDisposable
             () => Settings.LocalDeviceName,
             Settings.ControlPort,
             Settings.DiscoveryPort,
-            _certManager.ThumbprintSha256);
+            _certManager.ThumbprintSha256,
+            Logger);
 
         _networkHost = new FlowDeskNetworkHost(
             Settings,
@@ -99,17 +105,25 @@ public sealed class FlowDeskCoordinator : IAsyncDisposable
             {
                 var r = _screenManager.GetVirtualScreenBounds();
                 return (r.Width, r.Height);
-            });
+            },
+            Logger);
 
         WireEvents();
     }
 
     private void WireEvents()
     {
-        StateMachine.ConnectionChanged += (_, _) => StateChanged?.Invoke();
-        StateMachine.OwnershipChanged += (_, _, _) => StateChanged?.Invoke();
+        StateMachine.ConnectionChanged += (_, next) =>
+        {
+            Logger.Info("STATE", $"Connection -> {next}");
+            StateChanged?.Invoke();
+        };
+        StateMachine.OwnershipChanged += (prev, next, epoch) =>
+        {
+            Logger.Info("INPUT", $"Ownership: {prev} -> {next} (epoch {epoch})");
+            StateChanged?.Invoke();
+        };
 
-        _networkHost.DiagnosticLog += Log;
         _networkHost.PeerPaired += _ => SaveSettings();
         _networkHost.SessionConnected += OnSessionConnected;
         _networkHost.SessionDisconnected += OnSessionDisconnected;
@@ -124,12 +138,14 @@ public sealed class FlowDeskCoordinator : IAsyncDisposable
     public void Start()
     {
         _hookEngine.Start();
+        Logger.Info("INPUT", $"Hooks active — Keyboard:{_hookEngine.IsKeyboardHookActive}, Mouse:{_hookEngine.IsMouseHookActive}, RawInput:{_hookEngine.IsRawInputActive}");
+
         _clipboard.Start();
         _networkHost.Start();
         _discovery.Start();
 
         _inputLoopTask = Task.Run(() => ProcessCapturedInputsAsync(_cts.Token));
-        Log($"FlowDesk started as '{Settings.LocalDeviceName}' ({Settings.LocalDeviceId.ToString()[..8]})");
+        Logger.Info("APP", $"FlowDesk ready as '{Settings.LocalDeviceName}' (ID {Settings.LocalDeviceId.ToString()[..8]})");
     }
 
     public void SaveSettings() => _settingsStore.Save(Settings);
@@ -844,7 +860,7 @@ public sealed class FlowDeskCoordinator : IAsyncDisposable
         return Convert.ToHexStringLower(hash);
     }
 
-    private void Log(string message) => LogAdded?.Invoke($"[{DateTime.Now:HH:mm:ss}] {message}");
+    private void Log(string message) => Logger.Info("APP", message);
 
     public async ValueTask DisposeAsync()
     {
@@ -859,6 +875,7 @@ public sealed class FlowDeskCoordinator : IAsyncDisposable
         _clipboard.Dispose();
         _hookEngine.Dispose();
         SaveSettings();
+        Logger.Dispose();
         _cts.Dispose();
     }
 }

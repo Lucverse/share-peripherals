@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using FlowDesk.Core.Logging;
 using FlowDesk.Core.Models;
 using FlowDesk.Core.Protocol;
 using FlowDesk.Network.Security;
@@ -25,6 +26,7 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
     private readonly AppSettings _settings;
     private readonly DeviceCertificateManager _certManager;
     private readonly Func<(int Width, int Height)> _getScreenSize;
+    private readonly FlowDeskLogger? _logger;
     private readonly Lock _sessionLock = new();
 
     private TcpListener? _controlListener;
@@ -52,15 +54,36 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
     public event Action<string>? SessionDisconnected;
     public event Action<TrustedPeer>? PeerPaired;
     public event Action<string>? DiagnosticLog;
+    public event Action<string>? ConnectionFailed;
 
     public FlowDeskNetworkHost(
         AppSettings settings,
         DeviceCertificateManager certManager,
-        Func<(int Width, int Height)> getScreenSize)
+        Func<(int Width, int Height)> getScreenSize,
+        FlowDeskLogger? logger = null)
     {
         _settings = settings;
         _certManager = certManager;
         _getScreenSize = getScreenSize;
+        _logger = logger;
+    }
+
+    private void LogInfo(string msg)
+    {
+        _logger?.Info("NET", msg);
+        DiagnosticLog?.Invoke(msg);
+    }
+
+    private void LogWarn(string msg)
+    {
+        _logger?.Warn("NET", msg);
+        DiagnosticLog?.Invoke(msg);
+    }
+
+    private void LogError(string msg)
+    {
+        _logger?.Error("NET", msg);
+        DiagnosticLog?.Invoke(msg);
     }
 
     public void Start()
@@ -77,7 +100,7 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
         _ = Task.Run(() => AcceptLoopAsync(_controlListener, isControl: true, _cts.Token));
         _ = Task.Run(() => AcceptLoopAsync(_bulkListener, isControl: false, _cts.Token));
 
-        DiagnosticLog?.Invoke($"Listening on TLS TCP ports {_settings.ControlPort} (control) / {_settings.BulkPort} (bulk)");
+        LogInfo($"Listening on TLS TCP ports {_settings.ControlPort} (control) / {_settings.BulkPort} (bulk)");
     }
 
     public async Task<bool> ConnectOrPairAsync(string host, int controlPort, CancellationToken ct = default)
@@ -87,10 +110,12 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
 
         try
         {
+            LogInfo($"Connecting TCP to {host}:{controlPort}...");
             controlTcp = new TcpClient { NoDelay = true };
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connectCts.CancelAfter(TimeSpan.FromSeconds(5));
             await controlTcp.ConnectAsync(host, controlPort, connectCts.Token).ConfigureAwait(false);
+            LogInfo($"TCP connected to {host}:{controlPort}. Starting mutual TLS handshake...");
 
             string? remoteThumbprint = null;
             controlSsl = new SslStream(
@@ -113,6 +138,7 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
                 EnabledSslProtocols = SslProtocols.Tls13 | SslProtocols.Tls12,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck
             }, connectCts.Token).ConfigureAwait(false);
+            LogInfo($"TLS established ({controlSsl.SslProtocol}). Sending Handshake...");
 
             var (w, h) = _getScreenSize();
             await NetworkMessage.WriteFrameAsync(controlSsl, NetworkMessage.Create(
@@ -140,9 +166,12 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
                 throw new InvalidOperationException("Peer did not present a TLS certificate.");
             }
 
+            LogInfo($"HandshakeAck from {ack.DeviceName}: Accepted={ack.Accepted}, RequiresPairing={ack.RequiresPairing}, BulkPort={ack.BulkPort}");
+
             if (!ack.Accepted && ack.RequiresPairing)
             {
                 string code = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
+                LogInfo($"Initiating pairing with {ack.DeviceName} — code {code}");
                 OutgoingPairingCodeGenerated?.Invoke(new PairingApprovalRequest(ack.DeviceId, ack.DeviceName, host, code));
 
                 await NetworkMessage.WriteFrameAsync(controlSsl, NetworkMessage.Create(
@@ -160,7 +189,7 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
                 var decisionFrame = await NetworkMessage.ReadFrameAsync(controlSsl, pairTimeout.Token).ConfigureAwait(false);
                 if (decisionFrame == null || decisionFrame.Type != MessageType.PairConfirm)
                 {
-                    throw new InvalidOperationException("Pairing failed or timed out.");
+                    throw new InvalidOperationException("Pairing failed or timed out waiting for peer approval.");
                 }
 
                 var decision = decisionFrame.DeserializePayload<PairDecisionPayload>();
@@ -173,6 +202,7 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
 
                 var trusted = SaveTrustedPeer(ack.DeviceId, ack.DeviceName, remoteThumbprint, host, controlPort);
                 PeerPaired?.Invoke(trusted);
+                LogInfo($"Paired and trusted {ack.DeviceName} ({remoteThumbprint[..12]}...)");
             }
             else if (!ack.Accepted)
             {
@@ -203,14 +233,26 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
             await ActivateSessionAsync(session).ConfigureAwait(false);
 
             // Establish outbound Bulk channel
+            LogInfo($"Connecting Bulk TLS channel to {host}:{ack.BulkPort}...");
             await ConnectBulkChannelAsync(session, host, ack.BulkPort, remoteThumbprint, ct).ConfigureAwait(false);
 
-            DiagnosticLog?.Invoke($"Connected to {ack.DeviceName} ({host}) over TLS 1.3");
+            LogInfo($"Connected to {ack.DeviceName} ({host}) over {controlSsl.SslProtocol} (Control + Bulk ready)");
             return true;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            string reason = $"Timed out connecting to {host}:{controlPort} (5s). Check Windows Firewall on the other laptop (TCP {controlPort}/{_settings.BulkPort}).";
+            LogError(reason);
+            ConnectionFailed?.Invoke(reason);
+            try { controlSsl?.Dispose(); } catch { }
+            try { controlTcp?.Dispose(); } catch { }
+            return false;
         }
         catch (Exception ex)
         {
-            DiagnosticLog?.Invoke($"Connect to {host}:{controlPort} failed: {ex.Message}");
+            string reason = $"Connect to {host}:{controlPort} failed: {ex.Message}";
+            LogError(reason);
+            ConnectionFailed?.Invoke(reason);
             try { controlSsl?.Dispose(); } catch { }
             try { controlTcp?.Dispose(); } catch { }
             return false;
@@ -288,7 +330,7 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                DiagnosticLog?.Invoke($"Accept error ({(isControl ? "control" : "bulk")}): {ex.Message}");
+                LogWarn($"Accept error ({(isControl ? "control" : "bulk")}): {ex.Message}");
                 await Task.Delay(200, ct).ConfigureAwait(false);
             }
         }
@@ -298,9 +340,11 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
     {
         SslStream? ssl = null;
         bool transferredOwnership = false;
+        string remoteIp = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.MapToIPv4().ToString() ?? "unknown";
 
         try
         {
+            LogInfo($"Incoming {(expectedControl ? "control" : "bulk")} TCP connection from {remoteIp}");
             if (expectedControl)
             {
                 tcp.NoDelay = true;
@@ -334,6 +378,7 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
             var hsFrame = await NetworkMessage.ReadFrameAsync(ssl, authCts.Token).ConfigureAwait(false);
             if (hsFrame == null || hsFrame.Type != MessageType.Handshake)
             {
+                LogWarn($"Closed {remoteIp}: missing Handshake frame.");
                 return;
             }
 
@@ -341,11 +386,9 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
             if (clientThumbprint == null ||
                 !string.Equals(clientThumbprint, hs.CertificateThumbprint, StringComparison.OrdinalIgnoreCase))
             {
-                DiagnosticLog?.Invoke($"Rejected connection from {hs.DeviceName}: TLS thumbprint mismatch.");
+                LogWarn($"Rejected connection from {hs.DeviceName} ({remoteIp}): TLS thumbprint mismatch.");
                 return;
             }
-
-            string remoteIp = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.MapToIPv4().ToString() ?? "";
 
             if (hs.Channel == ChannelKind.Bulk)
             {
@@ -356,7 +399,11 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
                 {
                     current.AttachBulkStream(tcp, ssl);
                     transferredOwnership = true;
-                    DiagnosticLog?.Invoke($"Bulk TLS channel attached for {hs.DeviceName}");
+                    LogInfo($"Bulk TLS channel attached for {hs.DeviceName}");
+                }
+                else
+                {
+                    LogWarn($"Rejected Bulk channel from {hs.DeviceName}: no matching control session.");
                 }
                 return;
             }
@@ -367,6 +414,7 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
 
             if (!isTrusted)
             {
+                LogInfo($"Untrusted peer {hs.DeviceName} ({remoteIp}) — requesting pairing confirmation.");
                 await NetworkMessage.WriteFrameAsync(ssl, NetworkMessage.Create(
                     MessageType.HandshakeAck,
                     new HandshakeAckPayload
@@ -383,10 +431,12 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
                 var pairFrame = await NetworkMessage.ReadFrameAsync(ssl, pairTimeout.Token).ConfigureAwait(false);
                 if (pairFrame == null || pairFrame.Type != MessageType.PairRequest)
                 {
+                    LogWarn($"Pairing timed out or missing PairRequest from {hs.DeviceName}.");
                     return;
                 }
 
                 var pairReq = pairFrame.DeserializePayload<PairRequestPayload>();
+                LogInfo($"Showing pairing prompt for {hs.DeviceName} (code {pairReq.VerificationCode})...");
                 bool approved = false;
                 if (ApproveIncomingPairingAsync != null)
                 {
@@ -408,11 +458,13 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
 
                 if (!approved)
                 {
+                    LogWarn($"Pairing declined for {hs.DeviceName}.");
                     return;
                 }
 
                 trusted = SaveTrustedPeer(hs.DeviceId, hs.DeviceName, clientThumbprint, remoteIp, _settings.ControlPort);
                 PeerPaired?.Invoke(trusted);
+                LogInfo($"Approved and saved trusted peer {hs.DeviceName}.");
             }
             else
             {
@@ -442,11 +494,11 @@ public sealed class FlowDeskNetworkHost : IAsyncDisposable
 
             await ActivateSessionAsync(session).ConfigureAwait(false);
             transferredOwnership = true;
-            DiagnosticLog?.Invoke($"Accepted TLS 1.3 connection from {hs.DeviceName} ({remoteIp})");
+            LogInfo($"Accepted {ssl.SslProtocol} connection from {hs.DeviceName} ({remoteIp})");
         }
         catch (Exception ex)
         {
-            DiagnosticLog?.Invoke($"Incoming connection closed: {ex.Message}");
+            LogWarn($"Incoming connection ({remoteIp}) closed: {ex.Message}");
         }
         finally
         {

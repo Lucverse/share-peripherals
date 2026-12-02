@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -21,6 +22,14 @@ public partial class MainWindow : Window
         _viewModel = new MainViewModel(coordinator, Dispatcher);
         DataContext = _viewModel;
 
+        ((INotifyCollectionChanged)_viewModel.Logs).CollectionChanged += (_, _) =>
+        {
+            if (_viewModel.IsConsoleVisible && ConsoleListBox.Items.Count > 0)
+            {
+                ConsoleListBox.ScrollIntoView(ConsoleListBox.Items[^1]);
+            }
+        };
+
         _coordinator.NetworkHost.OutgoingPairingCodeGenerated += req =>
         {
             Dispatcher.BeginInvoke(() =>
@@ -34,7 +43,11 @@ public partial class MainWindow : Window
         {
             if (_coordinator.StateMachine.Connection == ConnectionState.Connected)
             {
-                Dispatcher.BeginInvoke(() => _viewModel.PairingBannerText = "");
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _viewModel.IsConnecting = false;
+                    _viewModel.PairingBannerText = "";
+                });
             }
         };
     }
@@ -52,6 +65,30 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
+    private void OnToggleConsoleClick(object sender, RoutedEventArgs e)
+    {
+        _viewModel.IsConsoleVisible = !_viewModel.IsConsoleVisible;
+        if (_viewModel.IsConsoleVisible && ConsoleListBox.Items.Count > 0)
+        {
+            ConsoleListBox.ScrollIntoView(ConsoleListBox.Items[^1]);
+        }
+    }
+
+    private void OnClearConsoleClick(object sender, RoutedEventArgs e)
+        => _viewModel.Logs.Clear();
+
+    private void OnCopyConsoleClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            System.Windows.Clipboard.SetText(string.Join(Environment.NewLine, _viewModel.Logs));
+        }
+        catch { }
+    }
+
+    private void OnDismissBannerClick(object sender, RoutedEventArgs e)
+        => _viewModel.PairingBannerText = "";
+
     private void OnSwitchControlClick(object sender, RoutedEventArgs e)
         => _coordinator.SwitchControlToRemoteManual();
 
@@ -65,24 +102,41 @@ public partial class MainWindow : Window
     {
         if (sender is System.Windows.Controls.Button { Tag: DiscoveredPeer peer })
         {
-            _ = ConnectAsync(peer.Address, peer.ControlPort);
+            _ = ConnectAsync(peer.DeviceName, peer.Address, peer.ControlPort);
         }
     }
 
     private void OnManualConnectClick(object sender, RoutedEventArgs e)
     {
         string host = _viewModel.ManualHost.Trim();
-        if (string.IsNullOrEmpty(host)) return;
+        if (string.IsNullOrEmpty(host))
+        {
+            _viewModel.PairingBannerText = "Enter the other laptop's IP address before clicking Connect.";
+            return;
+        }
         if (!int.TryParse(_viewModel.ManualPort, out int port)) port = 48750;
-        _ = ConnectAsync(host, port);
+        _ = ConnectAsync(host, host, port);
     }
 
-    private async Task ConnectAsync(string host, int port)
+    private async Task ConnectAsync(string displayName, string host, int port)
     {
-        bool ok = await _coordinator.NetworkHost.ConnectOrPairAsync(host, port);
-        if (!ok)
+        if (_viewModel.IsConnecting)
         {
-            await Dispatcher.InvokeAsync(() => _viewModel.PairingBannerText = "");
+            _coordinator.Logger.Warn("UI", "Connection attempt already in progress.");
+            return;
+        }
+
+        _viewModel.IsConnecting = true;
+        _viewModel.PairingBannerText = $"Connecting to {displayName} ({host}:{port})...";
+        _coordinator.Logger.Info("UI", $"Connect requested -> {displayName} ({host}:{port})");
+
+        try
+        {
+            await _coordinator.NetworkHost.ConnectOrPairAsync(host, port);
+        }
+        finally
+        {
+            await Dispatcher.InvokeAsync(() => _viewModel.IsConnecting = false);
         }
     }
 
@@ -96,17 +150,33 @@ public partial class MainWindow : Window
             }
             _coordinator.SaveSettings();
             _viewModel.RefreshTrustedPeers();
+            _coordinator.Logger.Info("UI", $"Removed trusted peer '{peer.DeviceName}'");
         }
     }
 
     private void OnOpenReceivedFolderClick(object sender, RoutedEventArgs e)
+        => OpenFolder(_coordinator.Settings.ReceivedFilesFolder);
+
+    private void OnOpenLogsFolderClick(object sender, RoutedEventArgs e)
+        => OpenFolder(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "FlowDesk",
+            "logs"));
+
+    private void OnRefreshNetworkClick(object sender, RoutedEventArgs e)
+    {
+        _viewModel.RefreshLocalIps();
+        _coordinator.Logger.Info("UI", $"Active IPv4 interfaces: {_viewModel.LocalIpSummary}");
+    }
+
+    private static void OpenFolder(string path)
     {
         try
         {
-            Directory.CreateDirectory(_coordinator.Settings.ReceivedFilesFolder);
+            Directory.CreateDirectory(path);
             Process.Start(new ProcessStartInfo
             {
-                FileName = _coordinator.Settings.ReceivedFilesFolder,
+                FileName = path,
                 UseShellExecute = true
             });
         }
