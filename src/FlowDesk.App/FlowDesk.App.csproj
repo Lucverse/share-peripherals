@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>FlowDesk</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FlowDesk.Core\FlowDesk.Core.csproj" />
+    <ProjectReference Include="..\FlowDesk.Windows\FlowDesk.Windows.csproj" />
+    <ProjectReference Include="..\FlowDesk.Network\FlowDesk.Network.csproj" />
+  </ItemGroup>
+
+</Project>

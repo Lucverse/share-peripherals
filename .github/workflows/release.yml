@@ -1,0 +1,72 @@
+name: Release FlowDesk
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.version }}" } else { "${{ github.ref_name }}" }
+          $clean = $tag.TrimStart('v')
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "clean=$clean" >> $env:GITHUB_OUTPUT
+
+      - name: Restore & Test
+        run: |
+          dotnet restore FlowDesk.slnx
+          dotnet test FlowDesk.slnx -c Release
+
+      - name: Publish standalone win-x64 exe
+        run: |
+          dotnet publish src/FlowDesk.App/FlowDesk.App.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:Version=${{ steps.ver.outputs.clean }} `
+            -o out/standalone
+
+      - name: Package release assets & SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exeTarget = "dist/FlowDesk-${{ steps.ver.outputs.tag }}-win-x64.exe"
+          Copy-Item "out/standalone/FlowDesk.exe" $exeTarget
+          $hash = (Get-FileHash $exeTarget -Algorithm SHA256).Hash.ToLower()
+          "$hash  FlowDesk-${{ steps.ver.outputs.tag }}-win-x64.exe" | Out-File -Encoding ascii "dist/SHA256SUMS.txt"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: FlowDesk ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/FlowDesk-${{ steps.ver.outputs.tag }}-win-x64.exe
+            dist/SHA256SUMS.txt

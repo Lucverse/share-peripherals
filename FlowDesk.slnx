@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FlowDesk.App/FlowDesk.App.csproj" />
+    <Project Path="src/FlowDesk.Core/FlowDesk.Core.csproj" />
+    <Project Path="src/FlowDesk.Network/FlowDesk.Network.csproj" />
+    <Project Path="src/FlowDesk.Windows/FlowDesk.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/FlowDesk.Core.Tests/FlowDesk.Core.Tests.csproj" />
+    <Project Path="tests/FlowDesk.Network.Tests/FlowDesk.Network.Tests.csproj" />
+  </Folder>
+</Solution>
